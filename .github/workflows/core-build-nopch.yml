@@ -18,6 +18,11 @@ on:
       - reopened
       - synchronize
       - ready_for_review
+    paths-ignore:
+      - '**/*.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/FUNDING.yml'
+      - '.github/labeler.yml'
   workflow_dispatch:
     inputs:
       scope:
