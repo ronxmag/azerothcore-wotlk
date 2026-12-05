@@ -21,6 +21,11 @@ on:
       - opened
       - reopened
       - synchronize
+    paths-ignore:
+      - '**/*.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/FUNDING.yml'
+      - '.github/labeler.yml'
   workflow_dispatch:
 
 concurrency:
