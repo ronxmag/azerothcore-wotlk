@@ -823,9 +823,18 @@ void WorldSession::HandleUpdateAccountData(WorldPacket& recv_data)
     if (type >= NUM_ACCOUNT_DATA_TYPES)
         return;
 
+    AccountDataType const dataType = AccountDataType(type);
+    TimePoint const now = GameTime::Now();
+    if (IsAccountDataUploadThrottled(dataType, now))
+    {
+        recv_data.rfinish();
+        return;
+    }
+
     if (decompressedSize == 0)                               // erase
     {
-        SetAccountData(AccountDataType(type), 0, "");
+        RecordAccountDataUpload(dataType, now);
+        SetAccountData(dataType, 0, "");
 
         WorldPacket data(SMSG_UPDATE_ACCOUNT_DATA_COMPLETE, 4 + 4);
         data << uint32(type);
@@ -838,7 +847,9 @@ void WorldSession::HandleUpdateAccountData(WorldPacket& recv_data)
     if (decompressedSize > 0xFFFF)
     {
         recv_data.rfinish();                   // unnneded warning spam in this case
-        LOG_ERROR("network.opcode", "UAD: Account data packet too big, size {}", decompressedSize);
+        if (ShouldLogRejectedPacket())
+            LOG_ERROR("network.opcode", "UAD: Account data packet too big, size {}", decompressedSize);
+
         return;
     }
 
@@ -849,7 +860,9 @@ void WorldSession::HandleUpdateAccountData(WorldPacket& recv_data)
     if (uncompress(dest.contents(), &realSize, recv_data.contents() + recv_data.rpos(), recv_data.size() - recv_data.rpos()) != Z_OK)
     {
         recv_data.rfinish();                   // unnneded warning spam in this case
-        LOG_ERROR("network.opcode", "UAD: Failed to decompress account data");
+        if (ShouldLogRejectedPacket())
+            LOG_ERROR("network.opcode", "UAD: Failed to decompress account data");
+
         return;
     }
 
@@ -858,7 +871,8 @@ void WorldSession::HandleUpdateAccountData(WorldPacket& recv_data)
     std::string adata;
     dest >> adata;
 
-    SetAccountData(AccountDataType(type), timestamp, adata);
+    RecordAccountDataUpload(dataType, now);
+    SetAccountData(dataType, timestamp, adata);
 
     WorldPacket data(SMSG_UPDATE_ACCOUNT_DATA_COMPLETE, 4 + 4);
     data << uint32(type);
@@ -1142,7 +1156,9 @@ void WorldSession::HandleComplainOpcode(WorldPackets::Misc::Complain& packet)
     // Complaint Received message
     SendPacket(WorldPackets::Misc::ComplainResult().Write());
 
-    if (sWorld->getBoolConfig(CONFIG_LOGSPAMREPORTS))
+    if (sWorld->getBoolConfig(CONFIG_LOGSPAMREPORTS)
+        && packet.SpamType <= 1
+        && TryRecordComplaint(packet.SpamType, packet.SpammerGuid))
     {
         CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_SPAM_REPORT);
 
@@ -1152,7 +1168,7 @@ void WorldSession::HandleComplainOpcode(WorldPackets::Misc::Complain& packet)
         stmt->SetData(3, packet.MailIdOrMessageType);
         stmt->SetData(4, packet.ChannelId);
         stmt->SetData(5, packet.SecondsSinceMessage);
-        stmt->SetData(6, packet.Description);
+        stmt->SetData(6, TruncateComplaintDescription(packet.Description));
         stmt->SetData(7, GameTime::GetGameTime().count());
 
         CharacterDatabase.Execute(stmt);
@@ -1737,13 +1753,46 @@ void WorldSession::HandleUpdateMissileTrajectory(WorldPacket& recvPacket)
     recvPacket >> targetX >> targetY >> targetZ;
     recvPacket >> moveStop;
 
-    Unit* caster = ObjectAccessor::GetUnit(*_player, guid);
-    Spell* spell = caster ? caster->GetCurrentSpell(CURRENT_GENERIC_SPELL) : nullptr;
-    if (!spell || spell->m_spellInfo->Id != spellId || !spell->m_targets.HasDst() || !spell->m_targets.HasSrc())
+    if (!SpellCastTargets::IsValidTrajectory(elevation, speed) ||
+        !Acore::IsValidMapCoord(curX, curY, curZ) || !Acore::IsValidMapCoord(targetX, targetY, targetZ))
     {
         recvPacket.rfinish();
         return;
     }
+
+    Unit* caster = ObjectAccessor::GetUnit(*_player, guid);
+    if (!caster || (caster != _player->m_mover && caster->GetCharmerOrOwnerOrOwnGUID() != _player->GetGUID()))
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
+    constexpr float MAX_TRAJECTORY_LAUNCH_OFFSET = 15.0f;
+    constexpr float MAX_TRAJECTORY_TARGET_RANGE = 300.0f;
+
+    Spell* spell = caster->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    if (!spell || (spell->getState() != SPELL_STATE_PREPARING && spell->getState() != SPELL_STATE_DELAYED) ||
+        spell->m_spellInfo->Id != spellId || !spell->m_targets.HasDst() || !spell->m_targets.HasSrc() ||
+        !spell->m_targets.HasTraj())
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
+    if (spell->HasUpdatedMissileTrajectory() || spell->HasUpdatedProjectilePosition())
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
+    if (!caster->IsWithinDist3d(curX, curY, curZ, MAX_TRAJECTORY_LAUNCH_OFFSET) ||
+        !caster->IsWithinDist3d(targetX, targetY, targetZ, MAX_TRAJECTORY_TARGET_RANGE))
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
+    spell->MarkMissileTrajectoryUpdated();
 
     Position pos = *spell->m_targets.GetSrcPos();
     pos.Relocate(curX, curY, curZ);
@@ -1755,6 +1804,9 @@ void WorldSession::HandleUpdateMissileTrajectory(WorldPacket& recvPacket)
 
     spell->m_targets.SetElevation(elevation);
     spell->m_targets.SetSpeed(speed);
+
+    if (spell->getState() == SPELL_STATE_DELAYED)
+        spell->RecalculateDelayMomentForDst();
 
     if (moveStop)
         HandleEmbeddedMovement(recvPacket);

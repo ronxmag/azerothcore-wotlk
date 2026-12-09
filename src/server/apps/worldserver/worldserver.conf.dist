@@ -413,6 +413,16 @@ Network.MaxRecvQueueBytes = 1048576
 Network.MaxSendQueueBytes = 16777216
 
 #
+#    Network.PreAuthTimeout
+#        Description: Maximum time (in seconds) an unauthenticated world connection may remain open
+#                     before being closed. Invalid (negative or non-numeric) values fall back to the
+#                     default.
+#        Default:     30
+#                     0 - (Disabled, disables the pre-authentication timeout)
+
+Network.PreAuthTimeout = 30
+
+#
 #    Network.TcpNoDelay:
 #        Description: TCP Nagle algorithm setting.
 #         Default:    0 - (Enabled, Less traffic, More latency)
@@ -2093,7 +2103,8 @@ CharactersPerAccount = 50
 #
 #    CharactersPerRealm
 #        Description: Limit number of characters per account on this realm.
-#        Range:       1-10
+#        Note:        Values above 10 need a client that can list more than 10 characters.
+#        Range:       1-255
 #        Default:     10 - (Client limitation)
 
 CharactersPerRealm = 10
@@ -2101,7 +2112,7 @@ CharactersPerRealm = 10
 #
 #    HeroicCharactersPerRealm
 #        Description: Limit number of heroic class characters per account on this realm.
-#        Range:       1-10
+#        Range:       1-255
 #        Default:     1
 
 HeroicCharactersPerRealm = 1
