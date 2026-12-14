@@ -1439,12 +1439,10 @@ void Spell::SelectImplicitAreaTargets(SpellEffIndex effIndex, SpellImplicitTarge
             Acore::Containers::RandomResize(targets, maxTargets);
         }
 
-        // Areas centred on another unit (e.g. Prayer of Healing's party) check line of sight from that unit
-        Position const* losPosition = referer != m_caster ? center : nullptr;
         for (std::list<WorldObject*>::iterator itr = targets.begin(); itr != targets.end(); ++itr)
         {
             if (Unit* unitTarget = (*itr)->ToUnit())
-                AddUnitTarget(unitTarget, effMask, false, true, losPosition);
+                AddUnitTarget(unitTarget, effMask, false);
             else if (GameObject* gObjTarget = (*itr)->ToGameObject())
                 AddGOTarget(gObjTarget, effMask);
         }
@@ -2449,11 +2447,11 @@ int32 Spell::GetUnitTargetIndexForEffect(ObjectGuid const& target, SpellEffIndex
     return -1;
 }
 
-void Spell::AddUnitTarget(Unit* target, uint32 effectMask, bool checkIfValid /*= true*/, bool implicit /*= true*/, Position const* losPosition /*= nullptr*/)
+void Spell::AddUnitTarget(Unit* target, uint32 effectMask, bool checkIfValid /*= true*/, bool implicit /*= true*/)
 {
     Unit* unitCaster = m_caster->ToUnit();
     for (uint32 effIndex = 0; effIndex < MAX_SPELL_EFFECTS; ++effIndex)
-        if (!m_spellInfo->Effects[effIndex].IsEffect() || !CheckEffectTarget(target, effIndex, losPosition))
+        if (!m_spellInfo->Effects[effIndex].IsEffect() || !CheckEffectTarget(target, effIndex))
             effectMask &= ~(1 << effIndex);
 
     // no effects left
@@ -3750,7 +3748,11 @@ SpellCastResult Spell::prepare(SpellCastTargets const* targets, AuraEffect const
 
     // don't allow channeled spells / spells with cast time to be casted while moving
     // (even if they are interrupted on moving, spells with almost immediate effect get to have their effect processed before movement interrupter kicks in)
-    if ((m_spellInfo->IsChanneled() || m_casttime) && unitCaster && unitCaster->IsPlayer() && unitCaster->isMoving() && m_spellInfo->InterruptFlags & SPELL_INTERRUPT_FLAG_MOVEMENT && !IsTriggered())
+    // creatures run on server splines whenever they chase or follow, so for them only a jump, pull,
+    // knockback or leap arc counts as moving
+    if ((m_spellInfo->IsChanneled() || m_casttime) && unitCaster
+        && (unitCaster->IsPlayer() ? unitCaster->isMoving() : unitCaster->IsOnParabolicSpline())
+        && m_spellInfo->InterruptFlags & SPELL_INTERRUPT_FLAG_MOVEMENT && !IsTriggered())
     {
         // 1. Has casttime, 2. Or doesn't have flag to allow action during channel
         if (m_casttime || !m_spellInfo->IsActionAllowedChannel())
@@ -8442,7 +8444,7 @@ CurrentSpellTypes Spell::GetCurrentContainer() const
         return(CURRENT_GENERIC_SPELL);
 }
 
-bool Spell::CheckEffectTarget(Unit const* target, uint32 eff, Position const* losPosition /*= nullptr*/) const
+bool Spell::CheckEffectTarget(Unit const* target, uint32 eff) const
 {
     Unit* unitCaster = m_caster->ToUnit();
     switch (m_spellInfo->Effects[eff].ApplyAuraName)
@@ -8469,6 +8471,12 @@ bool Spell::CheckEffectTarget(Unit const* target, uint32 eff, Position const* lo
     // this is only for target addition and target has to have unselectable flag, this is valid for FLAG_EXTRA_TRIGGER and quest triggers however there are some without this flag, used not_selectable
     if (m_spellInfo->HasAttribute(SPELL_ATTR2_IGNORE_LINE_OF_SIGHT) || (target->IsCreature() && target->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE) && (m_spellInfo->Effects[eff].TargetA.GetCheckType() == TARGET_CHECK_ENTRY || m_spellInfo->Effects[eff].TargetB.GetCheckType() == TARGET_CHECK_ENTRY)))
         return true;
+
+    // Members of a party or raid class area around the spell target (Prayer of Healing, Greater Blessings) need no
+    // line of sight. Only the spell target does, which CheckCast checks.
+    for (SpellImplicitTargetInfo const& targetInfo : { m_spellInfo->Effects[eff].TargetA, m_spellInfo->Effects[eff].TargetB })
+        if (targetInfo.GetTarget() == TARGET_UNIT_LASTTARGET_AREA_PARTY || targetInfo.GetTarget() == TARGET_UNIT_TARGET_AREA_RAID_CLASS)
+            return true;
 
      // if spell is triggered, need to check for LOS disable on the aura triggering it and inherit that behaviour
     if (IsTriggered() && m_triggeredByAuraSpell && (m_triggeredByAuraSpell.spellInfo->HasAttribute(SPELL_ATTR2_IGNORE_LINE_OF_SIGHT) ||
@@ -8550,12 +8558,7 @@ bool Spell::CheckEffectTarget(Unit const* target, uint32 eff, Position const* lo
                 losChecks &= ~LINEOFSIGHT_CHECK_GOBJECT_M2;
             }
 
-            if (losPosition)
-            {
-                if (!target->IsWithinLOS(losPosition->GetPositionX(), losPosition->GetPositionY(), losPosition->GetPositionZ(), VMAP::ModelIgnoreFlags::M2, LineOfSightChecks(losChecks)))
-                    return false;
-            }
-            else if (target != m_caster)
+            if (target != m_caster)
             {
                 if (m_targets.HasDst())
                 {
@@ -9441,9 +9444,13 @@ void Spell::TriggerGlobalCooldown()
             gcd = MAX_GCD;
     }
 
+    Optional<SystemTimePoint> earliestStart;
+    if (Player* player = unitCaster->ToPlayer(); player && !IsTriggered())
+        earliestStart = player->GetQueuedCastEarliestGcdStart();
+
     // Only players or controlled units have global cooldown
     if (unitCaster->GetCharmInfo() || unitCaster->IsPlayer())
-        unitCaster->GetSpellHistory()->AddGlobalCooldown(m_spellInfo, gcd);
+        unitCaster->GetSpellHistory()->AddGlobalCooldown(m_spellInfo, gcd, earliestStart);
 }
 
 void Spell::CancelGlobalCooldown()
