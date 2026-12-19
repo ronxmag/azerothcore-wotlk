@@ -131,6 +131,7 @@ World::World()
     _nextCalendarOldEventsDeletionTime = 0s;
     _nextGuildReset = 0s;
     _defaultDbcLocale = LOCALE_enUS;
+    _availableDbcLocaleMask = 0;
     _mail_expire_check_timer = 0s;
     _isClosed = false;
     _cleaningFlags = 0;
@@ -587,6 +588,9 @@ void World::SetInitialWorldSettings()
 
     LOG_INFO("server.loading", "Loading Gameobject Data...");
     sObjectMgr->LoadGameobjects();
+
+    LOG_INFO("server.loading", "Loading Spawn Entries...");
+    sObjectMgr->LoadSpawnEntries();                                // must be after LoadCreatures(), LoadGameobjects()
 
     LOG_INFO("server.loading", "Loading Spawn Group Data...");
     sObjectMgr->LoadSpawnGroups();                                 // must be after LoadCreatures() and LoadGameobjects()
