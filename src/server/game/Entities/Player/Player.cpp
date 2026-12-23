@@ -2304,7 +2304,7 @@ void Player::SetGameMaster(bool on)
         }
         if (HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP))
         {
-            RemoveByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP);
+            SetPvPStateFlag(UNIT_BYTE2_FLAG_FFA_PVP, false);
             sScriptMgr->OnPlayerFfaPvpStateUpdate(this, false);
         }
         ResetContestedPvP();
@@ -2337,7 +2337,7 @@ void Player::SetGameMaster(bool on)
         {
             if (!HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP))
             {
-                SetByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP);
+                SetPvPStateFlag(UNIT_BYTE2_FLAG_FFA_PVP, true);
                 sScriptMgr->OnPlayerFfaPvpStateUpdate(this, true);
             }
         }
@@ -2822,7 +2822,8 @@ void Player::InitStatsForLevel(bool reapplyMods)
     RemoveStandFlags(UNIT_STAND_FLAGS_ALL);                 // one form stealth modified bytes
     if (HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP))
     {
-        RemoveByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP | UNIT_BYTE2_FLAG_SANCTUARY);
+        SetPvPStateFlag(UNIT_BYTE2_FLAG_FFA_PVP, false);
+        SetPvPStateFlag(UNIT_BYTE2_FLAG_SANCTUARY, false);
         sScriptMgr->OnPlayerFfaPvpStateUpdate(this, false);
 
     }
@@ -3025,11 +3026,12 @@ void Player::SendNewMail()
     SendDirectMessage(&data);
 
     // The client caches its inbox and refuses to re-query it more than once a minute, so a mailbox
-    // opened inside that window still shows the old list. Pushing the inbox refreshes it in place.
+    // opened inside that window still shows the old list. Pushing the inbox refreshes it in place,
+    // keeping the mail the client shows where it is.
     // Only when in world: _LoadInventory mails problematic items during login, and that must not
     // push a mail list to a client that has not finished logging in yet.
     if (IsInWorld() && sWorld->getBoolConfig(CONFIG_MAIL_PUSH_INBOX_ON_DELIVERY))
-        GetSession()->SendMailList();
+        GetSession()->SendMailList(true);
 }
 
 void Player::AddNewMailDeliverTime(time_t deliver_time)
@@ -13346,7 +13348,7 @@ void Player::ResyncCanFlyToClient()
     if (!_pendingCanFlyResync || GetClientControlling() != this)
         return;
 
-    // a queued fear/confuse keeps the client out of control even without its unit flag
+    // a queued fear/confuse keeps the client out of control as well
     if (HasUnitState(UNIT_STATE_FLEEING | UNIT_STATE_CONFUSED))
         return;
 
@@ -16038,7 +16040,7 @@ void Player::SetIsSpectator(bool on)
         SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
         if (HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP))
         {
-            RemoveByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP);
+            SetPvPStateFlag(UNIT_BYTE2_FLAG_FFA_PVP, false);
             sScriptMgr->OnPlayerFfaPvpStateUpdate(this, false);
         }
         ResetContestedPvP();
@@ -16063,7 +16065,7 @@ void Player::SetIsSpectator(bool on)
             {
                 if (!HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP))
                 {
-                    SetByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP);
+                    SetPvPStateFlag(UNIT_BYTE2_FLAG_FFA_PVP, true);
                     sScriptMgr->OnPlayerFfaPvpStateUpdate(this, true);
 
                 }
