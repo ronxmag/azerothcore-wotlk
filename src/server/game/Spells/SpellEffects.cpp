@@ -61,6 +61,7 @@
 #include "Vehicle.h"
 #include "World.h"
 #include "WorldPacket.h"
+#include "WorldSession.h"
 
  /// @todo: this import is not necessary for compilation and marked as unused by the IDE
 //  however, for some reasons removing it would cause a damn linking issue
@@ -1413,7 +1414,8 @@ void Spell::EffectPowerDrain(SpellEffIndex effIndex)
 
         int32 gain = int32(newDamage * gainMultiplier);
 
-        unitCaster->EnergizeBySpell(unitCaster, m_spellInfo->Id, gain, PowerType);
+        // No energize log: the power drain log below already shows the gain
+        unitCaster->EnergizeBySpell(unitCaster, m_spellInfo->Id, gain, PowerType, false);
     }
     ExecuteLogEffectTakeTargetPower(effIndex, unitTarget, PowerType, newDamage, gainMultiplier);
 }
@@ -3283,9 +3285,12 @@ void Spell::EffectEnchantItemTmp(SpellEffIndex effIndex)
             item_owner->GetName(), itemTarget->GetTemplate()->Name1, itemTarget->GetEntry());
     }
 
-    item_owner->RemoveTradeableItem(itemTarget);
-    itemTarget->SetNotRefundable(item_owner);
-    itemTarget->ClearSoulboundTradeable(item_owner);
+    // The client warns that trading ends only for an enchant that binds the item, and it keeps offering the refund
+    if (pEnchant->slot & ENCHANTMENT_CAN_SOULBOUND)
+    {
+        item_owner->RemoveTradeableItem(itemTarget);
+        itemTarget->ClearSoulboundTradeable(item_owner);
+    }
 }
 
 void Spell::EffectTameCreature(SpellEffIndex /*effIndex*/)
@@ -4303,21 +4308,6 @@ void Spell::EffectDuel(SpellEffIndex effIndex)
     if (caster->duel || target->duel || !target->GetSocial() || target->GetSocial()->HasIgnore(caster->GetGUID()))
         return;
 
-    // Players can only fight a duel in zones with this flag
-    AreaTableEntry const* casterAreaEntry = sAreaTableStore.LookupEntry(caster->GetAreaId());
-    if (casterAreaEntry && !(casterAreaEntry->flags & AREA_FLAG_ALLOW_DUELS))
-    {
-        SendCastResult(SPELL_FAILED_NO_DUELING);            // Dueling isn't allowed here
-        return;
-    }
-
-    AreaTableEntry const* targetAreaEntry = sAreaTableStore.LookupEntry(target->GetAreaId());
-    if (targetAreaEntry && !(targetAreaEntry->flags & AREA_FLAG_ALLOW_DUELS))
-    {
-        SendCastResult(SPELL_FAILED_NO_DUELING);            // Dueling isn't allowed here
-        return;
-    }
-
     //CREATE DUEL FLAG OBJECT
     uint32 gameobject_id = m_spellInfo->Effects[effIndex].MiscValue;
     GameObject* pGameObj = sObjectMgr->IsGameObjectStaticTransport(gameobject_id) ? new StaticTransport() : new GameObject();
@@ -5140,6 +5130,10 @@ void Spell::EffectSkinning(SpellEffIndex /*effIndex*/)
     int32 targetLevel = creature->GetLevel();
 
     uint32 skill = creature->GetCreatureTemplate()->GetRequiredLootSkill();
+
+    // close an old loot window now: if it's of this corpse, closing it in SendLoot would remove the flag set below
+    if (ObjectGuid lootGuid = unitCaster->ToPlayer()->GetLootGUID())
+        unitCaster->ToPlayer()->GetSession()->DoLootRelease(lootGuid);
 
     creature->RemoveUnitFlag(UNIT_FLAG_SKINNABLE);
     creature->SetDynamicFlag(UNIT_DYNFLAG_LOOTABLE);
@@ -6076,6 +6070,7 @@ void Spell::EffectQuestStart(SpellEffIndex effIndex)
         if (quest->IsAutoAccept() && player->CanAddQuest(quest, false))
             player->AddQuestAndCheckCompletion(quest, player);
 
+        player->SetQuestOffer(player->GetGUID(), quest->GetQuestId());
         player->PlayerTalkClass->SendQuestGiverQuestDetails(quest, player->GetGUID(), true);
     }
 }
@@ -6266,7 +6261,7 @@ void Spell::EffectGameObjectRepair(SpellEffIndex /*effIndex*/)
     if (!unitCaster)
         return;
 
-    gameObjTarget->ModifyHealth(damage, unitCaster);
+    gameObjTarget->ModifyHealth(damage, unitCaster, GetSpellInfo()->Id);
 }
 
 void Spell::EffectGameObjectSetDestructionState(SpellEffIndex effIndex)
