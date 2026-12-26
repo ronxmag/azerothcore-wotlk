@@ -20,6 +20,7 @@
 #include "ConditionMgr.h"
 #include "Corpse.h"
 #include "DBCStores.h"
+#include "DBCStructure.h"
 #include "LootMgr.h"
 #include "ObjectMgr.h"
 #include "Player.h"
@@ -1536,12 +1537,18 @@ SpellCastResult SpellInfo::CheckLocation(uint32 map_id, uint32 zone_id, uint32 a
     if (AreaGroupId > 0)
     {
         bool found = false;
+        uint32 areaCount = 0;
         AreaGroupEntry const* groupEntry = sAreaGroupStore.LookupEntry(AreaGroupId);
         while (groupEntry)
         {
             for (uint8 i = 0; i < MAX_GROUP_AREA_IDS; ++i)
+            {
                 if (groupEntry->AreaId[i] == zone_id || groupEntry->AreaId[i] == area_id)
                     found = true;
+
+                if (groupEntry->AreaId[i])
+                    ++areaCount;
+            }
             if (found || !groupEntry->nextGroup)
                 break;
             // Try search in next group
@@ -1549,7 +1556,7 @@ SpellCastResult SpellInfo::CheckLocation(uint32 map_id, uint32 zone_id, uint32 a
         }
 
         if (!found)
-            return SPELL_FAILED_INCORRECT_AREA;
+            return areaCount == 1 ? SPELL_FAILED_REQUIRES_AREA : SPELL_FAILED_INCORRECT_AREA;
     }
 
     // continent limitation (virtual continent)
@@ -1563,7 +1570,7 @@ SpellCastResult SpellInfo::CheckLocation(uint32 map_id, uint32 zone_id, uint32 a
 
         if (!areaEntry || !areaEntry->IsFlyable() || (strict && (areaEntry->flags & AREA_FLAG_NO_FLY_ZONE) != 0) || !player->canFlyInZone(map_id, zone_id, this))
         {
-            return SPELL_FAILED_INCORRECT_AREA;
+            return SPELL_FAILED_NOT_HERE;
         }
     }
 
@@ -1871,11 +1878,14 @@ SpellCastResult SpellInfo::CheckTarget(WorldObject const* caster, WorldObject co
     Spell examples: [ID - 52864 Devour Water, ID - 52862 Devour Wind, ID - 49370 Wyrmrest Defender: Destabilize Azure Dragonshrine Effect] */
     if ((!unitCaster || !(unitCaster->IsCreature() && unitCaster->IsVehicle())) && (!unitCaster || unitCaster->GetCharmerOrOwner() != target))
     {
-        if (TargetAuraState && !unitTarget->HasAuraState(AuraStateType(TargetAuraState), this, unitCaster))
-            return SPELL_FAILED_TARGET_AURASTATE;
+        if (!unitCaster || !unitCaster->HasAuraTypeWithAffectMask(SPELL_AURA_ABILITY_IGNORE_AURASTATE, this))
+        {
+            if (TargetAuraState && !unitTarget->HasAuraState(AuraStateType(TargetAuraState), this, unitCaster))
+                return SPELL_FAILED_TARGET_AURASTATE;
 
-        if (TargetAuraStateNot && unitTarget->HasAuraState(AuraStateType(TargetAuraStateNot), this, unitCaster))
-            return SPELL_FAILED_TARGET_AURASTATE;
+            if (TargetAuraStateNot && unitTarget->HasAuraState(AuraStateType(TargetAuraStateNot), this, unitCaster))
+                return SPELL_FAILED_TARGET_AURASTATE;
+        }
     }
 
     if (TargetAuraSpell && !unitTarget->HasAura(sSpellMgr->GetSpellIdForDifficulty(TargetAuraSpell, caster)))
@@ -2802,6 +2812,42 @@ int32 SpellInfo::GetMaxDuration() const
     return (DurationEntry->Duration[2] == -1) ? -1 : std::abs(DurationEntry->Duration[2]);
 }
 
+namespace
+{
+int32 GetSpellRank(Unit const* caster, SpellInfo const* spellInfo)
+{
+    int32 rank = 0;
+    if (Player const* player = caster->ToPlayer())
+    {
+        uint32 const raceMask = player->getRaceMask();
+        uint32 const classMask = player->getClassMask();
+        SkillLineAbilityMapBounds bounds = sSpellMgr->GetSkillLineAbilityMapBounds(spellInfo->Id);
+        for (auto itr = bounds.first; itr != bounds.second; ++itr)
+        {
+            SkillLineAbilityEntry const* ability = itr->second;
+            if (ability->RaceMask && !(ability->RaceMask & raceMask))
+                continue;
+
+            if (ability->ClassMask && !(ability->ClassMask & classMask))
+                continue;
+
+            if (!player->HasSkill(ability->SkillLine))
+                continue;
+
+            rank = player->GetSkillValue(ability->SkillLine);
+            break;
+        }
+    }
+    else
+        rank = int32(caster->GetLevel()) * 5;
+
+    if (spellInfo->MaxLevel > 0 && rank > int32(spellInfo->MaxLevel) * 5)
+        rank = int32(spellInfo->MaxLevel) * 5;
+
+    return rank;
+}
+}
+
 uint32 SpellInfo::CalcCastTime(WorldObject* caster, Spell* spell) const
 {
     // not all spells have cast time index and this is all is pasiive abilities
@@ -2809,6 +2855,13 @@ uint32 SpellInfo::CalcCastTime(WorldObject* caster, Spell* spell) const
         return 0;
 
     int32 castTime = CastTimeEntry->CastTime;
+    if (CastTimeEntry->CastTimePerLevel)
+        if (Unit const* unitCaster = caster ? caster->ToUnit() : nullptr)
+            castTime += (GetSpellRank(unitCaster, this) / 5 - int32(BaseLevel)) * CastTimeEntry->CastTimePerLevel;
+
+    if (castTime < CastTimeEntry->MinCastTime)
+        castTime = CastTimeEntry->MinCastTime;
+
     if (HasAttribute(SPELL_ATTR0_USES_RANGED_SLOT) && (!IsAutoRepeatRangedSpell()))
         castTime += 500;
 
@@ -2823,10 +2876,6 @@ uint32 SpellInfo::GetMaxTicks() const
     int32 DotDuration = GetDuration();
     if (DotDuration == 0)
         return 1;
-
-    // 200% limit
-    if (DotDuration > 30000)
-        DotDuration = 30000;
 
     for (uint8 x = 0; x < MAX_SPELL_EFFECTS; x++)
     {
@@ -2910,7 +2959,8 @@ int32 SpellInfo::CalcPowerCost(WorldObject const* caster, SpellSchoolMask school
     if (AttributesEx4 & SPELL_ATTR4_WEAPON_SPEED_COST_SCALING)
     {
         uint32 speed = 0;
-        if (SpellShapeshiftFormEntry const* ss = sSpellShapeshiftFormStore.LookupEntry(unitCaster->GetShapeshiftForm()))
+        SpellShapeshiftFormEntry const* ss = sSpellShapeshiftFormStore.LookupEntry(unitCaster->GetShapeshiftForm());
+        if (ss && ss->attackSpeed)
             speed = ss->attackSpeed;
         else
         {
@@ -2921,7 +2971,8 @@ int32 SpellInfo::CalcPowerCost(WorldObject const* caster, SpellSchoolMask school
             speed = unitCaster->GetAttackTime(slot);
         }
 
-        powerCost += speed / 100;
+        // rounded, with haste the attack time can be 1 ms less than the speed of the weapon
+        powerCost += (speed + 50) / 100;
     }
 
     // Apply cost mod by spell
@@ -2989,8 +3040,8 @@ SpellInfo const* SpellInfo::GetAuraRankForLevel(uint8 level) const
     //if (IsPassive())
     //    return this;
 
-    // Client ignores spell with these attributes (sub_53D9D0)
-    if (HasAttribute(SPELL_ATTR0_COOLDOWN_ON_EVENT) || HasAttribute(SPELL_ATTR2_ALLOW_LOW_LEVEL_BUFF) || HasAttribute(SPELL_ATTR3_ONLY_PROC_ON_CASTER))
+    // Client ignores spells with these attributes
+    if (HasAttribute(SPELL_ATTR0_AURA_IS_DEBUFF) || HasAttribute(SPELL_ATTR2_ALLOW_LOW_LEVEL_BUFF))
         return this;
 
     bool needRankSelection = false;
