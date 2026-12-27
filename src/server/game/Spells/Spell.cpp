@@ -32,6 +32,7 @@
 #include "GridNotifiers.h"
 #include "Group.h"
 #include "InstanceScript.h"
+#include "Item.h"
 #include "Log.h"
 #include "LootMgr.h"
 #include "ObjectAccessor.h"
@@ -659,6 +660,7 @@ class SpellEvent : public BasicEvent
         bool Execute(uint64 e_time, uint32 p_time);
         void Abort(uint64 e_time);
         bool IsDeletable() const;
+        Spell* GetSpell() const { return m_Spell; }
 
     protected:
         Spell* m_Spell;
@@ -1089,6 +1091,31 @@ void Spell::RecalculateDelayMomentForDst()
 {
     m_delayMoment = CalculateDelayMomentForDst();
     m_caster->m_Events.ModifyEventTime(_spellEvent, Milliseconds(GetDelayStart() + m_delayMoment));
+}
+
+uint64 Spell::CalculateMissileFlightTime(float dist, float speed)
+{
+    // at least 1 ms, a m_delayMoment of 0 means not set
+    return std::max<uint64>(1, static_cast<uint64>(std::floor(dist / speed * 1000.0f)));
+}
+
+Spell* Spell::FindDelayedTrajectorySpell(Unit const* caster, uint32 spellId, uint8 castCount)
+{
+    if (!caster)
+        return nullptr;
+
+    BasicEvent* event = caster->m_Events.FindEvent([spellId, castCount](BasicEvent const* e)
+    {
+        SpellEvent const* spellEvent = dynamic_cast<SpellEvent const*>(e);
+        if (!spellEvent)
+            return false;
+
+        Spell const* spell = spellEvent->GetSpell();
+        return spell && spell->m_spellInfo->Id == spellId && spell->m_cast_count == castCount &&
+            spell->getState() == SPELL_STATE_DELAYED && spell->m_targets.HasDst() && spell->m_targets.HasTraj();
+    });
+
+    return event ? static_cast<SpellEvent*>(event)->GetSpell() : nullptr;
 }
 
 void Spell::SelectEffectImplicitTargets(SpellEffIndex effIndex, SpellImplicitTargetInfo const& targetType, uint32& processedEffectMask)
@@ -2103,7 +2130,7 @@ void Spell::SelectImplicitTrajTargets(SpellEffIndex effIndex, SpellImplicitTarge
         return;
 
     Position srcPos = *m_targets.GetSrcPos();
-    srcPos.SetOrientation(m_caster->GetOrientation());
+    srcPos.SetOrientation(srcPos.GetAngle(m_targets.GetDstPos()));
     float srcToDestDelta = m_targets.GetDstPos()->m_positionZ - srcPos.m_positionZ;
 
     std::list<WorldObject*> targets;
@@ -2112,8 +2139,6 @@ void Spell::SelectImplicitTrajTargets(SpellEffIndex effIndex, SpellImplicitTarge
     SearchTargets<Acore::WorldObjectListSearcher<Acore::WorldObjectSpellTrajTargetCheck> > (searcher, GRID_MAP_TYPE_MASK_ALL, m_caster, &srcPos, dist2d);
     if (targets.empty())
         return;
-
-    targets.sort(Acore::ObjectDistanceOrderPred(m_caster));
 
     float b = tangent(m_targets.GetElevation());
     float a = (srcToDestDelta - dist2d * b) / (dist2d * dist2d);
@@ -2157,20 +2182,19 @@ void Spell::SelectImplicitTrajTargets(SpellEffIndex effIndex, SpellImplicitTarge
         if (fabs(dz - height) > size + b / 2.0f + TRAJECTORY_MISSILE_SIZE)
             continue;
 
+        // the nearest one from the source of the shot, which can be away from the caster
         if (distToHitPoint < bestDist)
-        {
             bestDist = distToHitPoint;
-            break;
-        }
     }
 
     if (dist2d > bestDist)
     {
-        float x = m_targets.GetSrcPos()->m_positionX + std::cos(unitCaster->GetOrientation()) * bestDist;
-        float y = m_targets.GetSrcPos()->m_positionY + std::sin(unitCaster->GetOrientation()) * bestDist;
+        float const azimuth = srcPos.GetOrientation();
+        float x = m_targets.GetSrcPos()->m_positionX + std::cos(azimuth) * bestDist;
+        float y = m_targets.GetSrcPos()->m_positionY + std::sin(azimuth) * bestDist;
         float z = m_targets.GetSrcPos()->m_positionZ + bestDist * (a * bestDist + b);
 
-        SpellDestination dest(x, y, z, unitCaster->GetOrientation());
+        SpellDestination dest(x, y, z, azimuth);
         CallScriptDestinationTargetSelectHandlers(dest, effIndex, targetType);
         m_targets.ModDst(dest);
     }
@@ -2632,12 +2656,7 @@ void Spell::AddUnitTarget(Unit* target, uint32 effectMask, bool checkIfValid /*=
     if (m_spellInfo->Speed > 0.0f && m_caster != target)
     {
         // calculate spell incoming interval
-        /// @todo: this is a hack
-        float dist = m_caster->GetDistance(target->GetPositionX(), target->GetPositionY(), target->GetPositionZ());
-
-        if (dist < 5.0f)
-            dist = 5.0f;
-        targetInfo.timeDelay = (uint64) std::floor(dist / m_spellInfo->Speed * 1000.0f);
+        targetInfo.timeDelay = CalculateMissileFlightTime(m_caster->GetExactDist(target), m_spellInfo->Speed);
 
         // Calculate minimum incoming time
         if (m_delayMoment == 0 || m_delayMoment > targetInfo.timeDelay)
@@ -2734,10 +2753,7 @@ void Spell::AddGOTarget(GameObject* go, uint32 effectMask)
     if (m_spellInfo->Speed > 0.0f)
     {
         // calculate spell incoming interval
-        float dist = m_caster->GetDistance(go->GetPositionX(), go->GetPositionY(), go->GetPositionZ());
-        if (dist < 5.0f)
-            dist = 5.0f;
-        target.timeDelay = uint64(std::floor(dist / m_spellInfo->Speed * 1000.0f));
+        target.timeDelay = CalculateMissileFlightTime(m_caster->GetExactDist(go), m_spellInfo->Speed);
         if (m_delayMoment == 0 || m_delayMoment > target.timeDelay)
             m_delayMoment = target.timeDelay;
     }
@@ -5007,17 +5023,47 @@ void Spell::WriteCastResultInfo(WorldPacket& data, Player* caster, SpellInfo con
             }
             break;
         case SPELL_FAILED_TOTEMS:
-            if (spellInfo->Totem[0])
-                data << uint32(spellInfo->Totem[0]);
-            if (spellInfo->Totem[1])
-                data << uint32(spellInfo->Totem[1]);
-            break;
+            {
+                uint32 missingTotem = 0;
+                for (uint32 totem : spellInfo->Totem)
+                {
+                    if (!totem)
+                        continue;
+
+                    if (!missingTotem)
+                        missingTotem = totem;
+
+                    if (caster && !caster->HasItemCount(totem))
+                    {
+                        missingTotem = totem;
+                        break;
+                    }
+                }
+
+                data << uint32(missingTotem);
+                break;
+            }
         case SPELL_FAILED_TOTEM_CATEGORY:
-            if (spellInfo->TotemCategory[0])
-                data << uint32(spellInfo->TotemCategory[0]);
-            if (spellInfo->TotemCategory[1])
-                data << uint32(spellInfo->TotemCategory[1]);
-            break;
+            {
+                uint32 missingTotemCategory = 0;
+                for (uint32 totemCategory : spellInfo->TotemCategory)
+                {
+                    if (!totemCategory)
+                        continue;
+
+                    if (!missingTotemCategory)
+                        missingTotemCategory = totemCategory;
+
+                    if (caster && !caster->HasItemTotemCategory(totemCategory))
+                    {
+                        missingTotemCategory = totemCategory;
+                        break;
+                    }
+                }
+
+                data << uint32(missingTotemCategory);
+                break;
+            }
         case SPELL_FAILED_EQUIPPED_ITEM_CLASS:
         case SPELL_FAILED_EQUIPPED_ITEM_CLASS_MAINHAND:
         case SPELL_FAILED_EQUIPPED_ITEM_CLASS_OFFHAND:
@@ -5026,13 +5072,21 @@ void Spell::WriteCastResultInfo(WorldPacket& data, Player* caster, SpellInfo con
             break;
         case SPELL_FAILED_TOO_MANY_OF_ITEM:
             {
-                uint32 item = 0;
-                for (int8 eff = 0; eff < MAX_SPELL_EFFECTS; eff++)
-                    if (spellInfo->Effects[eff].ItemType)
-                        item = spellInfo->Effects[eff].ItemType;
-                ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
-                if (proto && proto->ItemLimitCategory)
-                    data << uint32(proto->ItemLimitCategory);
+                uint32 limitCategory = param1 ? *param1 : 0;
+                if (!limitCategory)
+                {
+                    uint32 item = 0;
+                    for (int8 eff = 0; eff < MAX_SPELL_EFFECTS; eff++)
+                        if (spellInfo->Effects[eff].ItemType)
+                            item = spellInfo->Effects[eff].ItemType;
+
+                    if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item))
+                        limitCategory = proto->ItemLimitCategory;
+                }
+
+                if (limitCategory)
+                    data << uint32(limitCategory);
+
                 break;
             }
         case SPELL_FAILED_CUSTOM_ERROR:
@@ -5081,6 +5135,15 @@ void Spell::WriteCastResultInfo(WorldPacket& data, Player* caster, SpellInfo con
     }
 }
 
+SpellCastResult Spell::ReportCreateItemError(Player* caster, uint32 itemId, InventoryResult msg)
+{
+    if (msg == EQUIP_ERR_CANT_CARRY_MORE_OF_THIS || msg == EQUIP_ERR_ITEM_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED)
+        return SPELL_FAILED_TOO_MANY_OF_ITEM;
+
+    caster->SendEquipError(msg, nullptr, nullptr, itemId);
+    return SPELL_FAILED_DONT_REPORT;
+}
+
 void Spell::SendCastResult(Player* caster, SpellInfo const* spellInfo, uint8 castCount, SpellCastResult result,
     SpellCustomErrors customError /*= SPELL_CUSTOM_ERROR_NONE*/, uint32* param1 /*= nullptr*/,
     uint32* param2 /*= nullptr*/)
@@ -5103,7 +5166,7 @@ void Spell::SendCastResult(SpellCastResult result, uint32* param1 /*= nullptr*/,
     if (result == SPELL_CAST_OK)
         return;
 
-    if (!unitCaster->IsPlayer() || unitCaster->IsCharmed())
+    if (!unitCaster->IsPlayer() || (unitCaster->IsCharmed() && !_fromClient))
         return;
 
     if (unitCaster->ToPlayer()->GetSession()->PlayerLoading())  // don't send cast results at loading time
@@ -6503,6 +6566,27 @@ SpellCastResult Spell::CheckCast(bool strict, uint32* param1, uint32* param2)
             return SPELL_FAILED_MOVING;
     }
 
+    // Match the client's movement mask for channels and instant casts whose aura breaks on movement
+    if (_fromClient && unitCaster && unitCaster->IsPlayer() && !IsTriggered())
+    {
+        constexpr uint32 castMovingFlags = MOVEMENTFLAG_FORWARD | MOVEMENTFLAG_BACKWARD |
+            MOVEMENTFLAG_STRAFE_LEFT | MOVEMENTFLAG_STRAFE_RIGHT |
+            MOVEMENTFLAG_FALLING | MOVEMENTFLAG_ASCENDING | MOVEMENTFLAG_DESCENDING;
+        constexpr uint32 moveInterruptFlags = AURA_INTERRUPT_FLAG_MOVE | AURA_INTERRUPT_FLAG_TURNING;
+        constexpr uint32 locationTargetMask = TARGET_FLAG_SOURCE_LOCATION | TARGET_FLAG_DEST_LOCATION;
+
+        if (unitCaster->HasUnitMovementFlag(castMovingFlags) && !(m_spellInfo->Targets & locationTargetMask))
+        {
+            if (m_spellInfo->IsChanneled() && (m_spellInfo->ChannelInterruptFlags & moveInterruptFlags))
+                return SPELL_FAILED_MOVING;
+
+            if ((m_spellInfo->InterruptFlags & SPELL_INTERRUPT_FLAG_MOVEMENT) &&
+                !m_spellInfo->HasAttribute(SPELL_ATTR2_AUTO_REPEAT) &&
+                (m_spellInfo->AuraInterruptFlags & moveInterruptFlags))
+                return SPELL_FAILED_MOVING;
+        }
+    }
+
     Vehicle* vehicle = unitCaster ? unitCaster->GetVehicle() : nullptr;
     if (vehicle && !HasTriggeredCastFlag(TRIGGERED_IGNORE_CASTER_MOUNTED_OR_ON_VEHICLE))
     {
@@ -6738,6 +6822,21 @@ SpellCastResult Spell::CheckCast(bool strict, uint32* param1, uint32* param2)
     // xinef: do not skip triggered spells if they posses prevention type (eg. Bladestorm vs Hand of Protection)
     if (!HasTriggeredCastFlag(TRIGGERED_IGNORE_CASTER_AURAS) || (m_spellInfo->PreventionType > SPELL_PREVENTION_TYPE_NONE && m_triggeredByAuraSpell && m_triggeredByAuraSpell.spellInfo->IsPositive()))
     {
+        if (_fromClient && unitCaster && unitCaster->IsPlayer() && unitCaster->IsCharmed())
+        {
+            uint32 mechanic = MECHANIC_NONE;
+            if (!CheckSpellCancelsCharm(&mechanic))
+            {
+                if (param1 && mechanic)
+                {
+                    *param1 = mechanic;
+                    return SPELL_FAILED_PREVENTED_BY_MECHANIC;
+                }
+
+                return SPELL_FAILED_CHARMED;
+            }
+        }
+
         uint32 mechanic = MECHANIC_NONE;
         castResult = CheckCasterAuras(HasTriggeredCastFlag(TRIGGERED_IGNORE_CASTER_AURAS), &mechanic);
         if (castResult != SPELL_CAST_OK)
@@ -6763,9 +6862,15 @@ SpellCastResult Spell::CheckCast(bool strict, uint32* param1, uint32* param2)
     }
 
     // script hook
+    _castResultParam = 0;
     castResult = CallScriptCheckCastHandlers();
     if (castResult != SPELL_CAST_OK)
+    {
+        if (param1)
+            *param1 = _castResultParam;
+
         return castResult;
+    }
 
     bool hasDispellableAura = false;
     bool hasNonDispelEffect = false;
@@ -7714,6 +7819,31 @@ namespace
     }
 }
 
+bool Spell::CheckSpellCancelsCharm(uint32* mechanic /*= nullptr*/) const
+{
+    Unit* unitCaster = m_caster->ToUnit();
+    if (!unitCaster)
+        return false;
+
+    bool hasCharmAura = false;
+    for (AuraType type : { SPELL_AURA_MOD_CHARM, SPELL_AURA_AOE_CHARM, SPELL_AURA_MOD_POSSESS })
+    {
+        for (AuraEffect const* aurEff : unitCaster->GetAuraEffectsByType(type))
+        {
+            hasCharmAura = true;
+            if (!m_spellInfo->CanSpellCastOverrideAuraEffect(aurEff))
+            {
+                if (mechanic)
+                    *mechanic = aurEff->GetSpellInfo()->GetEffectMechanic(aurEff->GetEffIndex());
+
+                return false;
+            }
+        }
+    }
+
+    return hasCharmAura;
+}
+
 SpellCastResult Spell::CheckCasterAuras(bool preventionOnly, uint32* mechanic /*= nullptr*/) const
 {
     Unit* unitCaster = m_caster->ToUnit();
@@ -8307,8 +8437,17 @@ SpellCastResult Spell::CheckItems(uint32* param1, uint32* param2)
     {
         // Xinef: this is not true in my opinion, in eg bladestorm will not be canceled after disarm
         //if (!HasTriggeredCastFlag(TRIGGERED_IGNORE_EQUIPPED_ITEM_REQUIREMENT))
-        if (unitCaster->IsPlayer() && !unitCaster->ToPlayer()->HasItemFitToSpellRequirements(m_spellInfo))
+        if (unitCaster->IsPlayer() &&
+            !unitCaster->ToPlayer()->HasItemFitToSpellRequirements(m_spellInfo, nullptr, !IsTriggered()))
+        {
+            if (m_spellInfo->HasAttribute(SPELL_ATTR3_REQUIRES_MAIN_HAND_WEAPON))
+                return SPELL_FAILED_EQUIPPED_ITEM_CLASS_MAINHAND;
+
+            if (m_spellInfo->HasAttribute(SPELL_ATTR3_REQUIRES_OFF_HAND_WEAPON))
+                return SPELL_FAILED_EQUIPPED_ITEM_CLASS_OFFHAND;
+
             return SPELL_FAILED_EQUIPPED_ITEM_CLASS;
+        }
     }
 
     // do not take reagents for these item casts
@@ -8436,7 +8575,7 @@ SpellCastResult Spell::CheckItems(uint32* param1, uint32* param2)
                             {
                                 // Conjure Food/Water/Refreshment spells
                                 if (m_spellInfo->SpellFamilyName != SPELLFAMILY_MAGE || (!(m_spellInfo->SpellFamilyFlags[0] & 0x40000000)))
-                                    return SPELL_FAILED_TOO_MANY_OF_ITEM;
+                                    return ReportCreateItemError(player, m_spellInfo->Effects[i].ItemType, msg);
                                 else if (!(target->ToPlayer()->HasItemCount(m_spellInfo->Effects[i].ItemType)))
                                 {
                                     player->SendEquipError(msg, nullptr, nullptr, m_spellInfo->Effects[i].ItemType);
@@ -8603,14 +8742,14 @@ SpellCastResult Spell::CheckItems(uint32* param1, uint32* param2)
                     uint32 item_disenchantskilllevel = itemProto->RequiredDisenchantSkill;
                     if (item_disenchantskilllevel == uint32(-1))
                         return SPELL_FAILED_CANT_BE_DISENCHANTED;
-                    if (item_disenchantskilllevel > player->GetSkillValue(SKILL_ENCHANTING))
-                        return SPELL_FAILED_LOW_CASTLEVEL;
                     if (item_quality > 4 || item_quality < 2)
                         return SPELL_FAILED_CANT_BE_DISENCHANTED;
                     if (itemProto->Class != ITEM_CLASS_WEAPON && itemProto->Class != ITEM_CLASS_ARMOR)
                         return SPELL_FAILED_CANT_BE_DISENCHANTED;
                     if (!itemProto->DisenchantID)
                         return SPELL_FAILED_CANT_BE_DISENCHANTED;
+                    if (item_disenchantskilllevel > player->GetSkillValue(SKILL_ENCHANTING))
+                        return SPELL_FAILED_CANT_BE_DISENCHANTED_SKILL;
                     break;
                 }
             case SPELL_EFFECT_PROSPECTING:
@@ -9747,9 +9886,13 @@ SpellCastResult Spell::CallScriptCheckCastHandlers()
         std::list<SpellScript::CheckCastHandler>::iterator hookItrEnd = (*scritr)->OnCheckCast.end(), hookItr = (*scritr)->OnCheckCast.begin();
         for (; hookItr != hookItrEnd; ++hookItr)
         {
+            // The first failure counts, with its own extra value
+            uint32 const param = _castResultParam;
             SpellCastResult tempResult = (*hookItr).Call(*scritr);
             if (retVal == SPELL_CAST_OK)
                 retVal = tempResult;
+            else
+                _castResultParam = param;
         }
 
         (*scritr)->_FinishScriptCall();
@@ -10351,7 +10494,7 @@ namespace Acore
     bool WorldObjectSpellTrajTargetCheck::operator()(WorldObject* target)
     {
         // return all targets on missile trajectory (0 - size of a missile)
-        if (!_caster->HasInLine(target, target->GetCombatReach(), TRAJECTORY_MISSILE_SIZE))
+        if (!_position->HasInLine(target, target->GetCombatReach(), TRAJECTORY_MISSILE_SIZE))
             return false;
 
         if (target->GetExactDist2d(_position) > _range)
