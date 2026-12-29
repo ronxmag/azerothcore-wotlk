@@ -864,7 +864,6 @@ struct npc_frost_freeze_trap : public NullCreatureAI
                     events.ScheduleEvent(EVENT_ACTIVATE_TRAP, 22s);
                 }
     }
-};
 
 struct npc_crok_scourgebane : public npc_escortAI
 {
@@ -1033,6 +1032,7 @@ struct npc_crok_scourgebane : public npc_escortAI
                 }
             }
         }
+    }
 
         if (HealthBelowPct(10))
         {

@@ -61,6 +61,7 @@
 #include <algorithm>
 #include <cmath>
 #include <G3D/g3dmath.h>
+#include <optional>
 #include <utility>
 
 /// @todo: this import is not necessary for compilation and marked as unused by the IDE
@@ -75,6 +76,11 @@ extern pEffect SpellEffects[TOTAL_SPELL_EFFECTS];
 
 namespace
 {
+bool CanSpellReflectOntoCaster(SpellInfo const* spellInfo)
+{
+    return !spellInfo->HasAttribute(SPELL_ATTR7_REFLECTION_ONLY_DEFENDS);
+}
+
 bool CheckTameableHunterPet(Player* playerCaster, PetStable::PetInfo const& petInfo)
 {
     CreatureTemplate const* creatureInfo = sObjectMgr->GetCreatureTemplate(petInfo.CreatureId);
@@ -2580,9 +2586,16 @@ int32 Spell::GetUnitTargetIndexForEffect(ObjectGuid const& target, SpellEffIndex
 void Spell::AddUnitTarget(Unit* target, uint32 effectMask, bool checkIfValid /*= true*/, bool implicit /*= true*/)
 {
     Unit* unitCaster = m_caster->ToUnit();
+    std::optional<bool> defaultLosCache;
     for (uint32 effIndex = 0; effIndex < MAX_SPELL_EFFECTS; ++effIndex)
-        if (!m_spellInfo->Effects[effIndex].IsEffect() || !CheckEffectTarget(target, effIndex))
-            effectMask &= ~(1 << effIndex);
+    {
+        uint32 const effBit = 1u << effIndex;
+        if (!(effectMask & effBit))
+            continue;
+
+        if (!m_spellInfo->Effects[effIndex].IsEffect() || !CheckEffectTarget(target, effIndex, defaultLosCache))
+            effectMask &= ~effBit;
+    }
 
     // no effects left
     if (!effectMask)
@@ -2598,8 +2611,11 @@ void Spell::AddUnitTarget(Unit* target, uint32 effectMask, bool checkIfValid /*=
 
     // Check for effect immune skip if immuned
     for (uint32 effIndex = 0; effIndex < MAX_SPELL_EFFECTS; ++effIndex)
-        if (target->IsImmunedToSpellEffect(m_spellInfo, effIndex, unitCaster))
-            effectMask &= ~(1 << effIndex);
+    {
+        uint32 const effBit = 1u << effIndex;
+        if ((effectMask & effBit) && target->IsImmunedToSpellEffect(m_spellInfo, effIndex, unitCaster))
+            effectMask &= ~effBit;
+    }
 
     ObjectGuid targetGUID = target->GetGUID();
 
@@ -2668,18 +2684,26 @@ void Spell::AddUnitTarget(Unit* target, uint32 effectMask, bool checkIfValid /*=
     // If target reflect spell back to caster
     if (targetInfo.missCondition == SPELL_MISS_REFLECT)
     {
+        bool const reflectsOntoCaster = CanSpellReflectOntoCaster(m_spellInfo);
+
         // Calculate reflected spell result on caster
-        targetInfo.reflectResult = unitCaster ? unitCaster->SpellHitResult(unitCaster, this, m_canReflect) : SPELL_MISS_NONE;
+        targetInfo.reflectResult = SPELL_MISS_NONE;
+        if (unitCaster && reflectsOntoCaster)
+            targetInfo.reflectResult = unitCaster->SpellHitResult(unitCaster, this, m_canReflect);
 
         if (targetInfo.reflectResult == SPELL_MISS_REFLECT)     // Impossible reflect again, so simply deflect spell
             targetInfo.reflectResult = SPELL_MISS_PARRY;
 
-        // Increase time interval for reflected spells by 1.5
         if (unitCaster)
             unitCaster->m_Events.AddEventAtOffset(new ReflectEvent(unitCaster, targetInfo.targetGUID, m_spellInfo), Milliseconds(targetInfo.timeDelay));
-        targetInfo.timeDelay += targetInfo.timeDelay >> 1;
 
-        m_spellFlags |= SPELL_FLAG_REFLECTED;
+        if (reflectsOntoCaster)
+        {
+            // Increase time interval for reflected spells by 1.5
+            targetInfo.timeDelay += targetInfo.timeDelay >> 1;
+
+            m_spellFlags |= SPELL_FLAG_REFLECTED;
+        }
 
         // HACK: workaround check for succubus seduction case
         /// @todo: seduction should be casted only on humanoids (not demons)
@@ -2898,6 +2922,8 @@ void Spell::DoAllEffectOnTarget(TargetInfo* target)
 
     if (missInfo == SPELL_MISS_NONE)                          // In case spell hit target, do all effect on that target
         spellHitTarget = unitTarget;
+    else if (missInfo == SPELL_MISS_REFLECT && !CanSpellReflectOntoCaster(m_spellInfo))
+        canEffectTrigger = false;                           // Only stopped, ReflectEvent does the reflect proc
     else if (missInfo == SPELL_MISS_REFLECT)                // In case spell reflect from target, do all effect on caster (if hit)
     {
         missInfo = target->reflectResult;
@@ -3519,12 +3545,6 @@ SpellMissInfo Spell::DoSpellHitOnUnit(Unit* unit, uint32 effectMask, bool scaleA
                 positive = aurApp->IsPositive();
 
             duration = caster->ModSpellDuration(aurSpellInfo, unit, duration, positive, effectMask);
-
-            // xinef: haste affects duration of those spells twice
-            if (m_originalCaster
-                && (m_originalCaster->HasAuraTypeWithAffectMask(SPELL_AURA_PERIODIC_HASTE, aurSpellInfo)
-                || m_spellInfo->HasAttribute(SPELL_ATTR5_SPELL_HASTE_AFFECTS_PERIODIC)))
-                duration = int32(duration * m_originalCaster->GetFloatValue(UNIT_MOD_CAST_SPEED));
 
             if (m_spellValue->AuraDuration != 0)
             {
@@ -6081,10 +6101,10 @@ void Spell::TakePower()
         return;
     }
 
-    if (hit)
+    if (hit || !m_spellInfo->HasAttribute(SPELL_ATTR1_DISCOUNT_POWER_ON_MISS))
         unitCaster->ModifyPower(PowerType, -m_powerCost);
     else
-        unitCaster->ModifyPower(PowerType, -irand(0, m_powerCost / 4));
+        unitCaster->ModifyPower(PowerType, -CalculatePct(m_powerCost, 20)); // a missed ability costs one fifth
 
     // Set the five second timer
     if (PowerType == POWER_MANA && m_powerCost > 0)
@@ -6412,7 +6432,8 @@ SpellCastResult Spell::CheckCast(bool strict, uint32* param1, uint32* param2)
             if (!HasTriggeredCastFlag(TRIGGERED_IGNORE_CASTER_AURASTATE) && unitCaster->ToPlayer()->HasPlayerFlag(PLAYER_ALLOW_ONLY_ABILITY) && !IsNextMeleeSwingSpell())
                 return SPELL_FAILED_SPELL_IN_PROGRESS;
 
-            if (!HasTriggeredCastFlag(TRIGGERED_IGNORE_SPELL_AND_CATEGORY_CD) && !unitCaster->GetSpellHistory()->IsReady(m_spellInfo, m_CastItem ? m_CastItem->GetEntry() : 0))
+            if (!HasTriggeredCastFlag(TRIGGERED_IGNORE_SPELL_AND_CATEGORY_CD) && unitCaster->HasSpellHistory()
+                && !unitCaster->GetSpellHistory()->IsReady(m_spellInfo, m_CastItem ? m_CastItem->GetEntry() : 0))
             {
                 if (m_triggeredByAuraSpell)
                     return SPELL_FAILED_DONT_REPORT;
@@ -6426,7 +6447,7 @@ SpellCastResult Spell::CheckCast(bool strict, uint32* param1, uint32* param2)
                 return SPELL_FAILED_NOT_READY;
         }
         else if (!IsTriggered() && unitCaster && unitCaster->IsCreature() && m_spellInfo->PreventionType == SPELL_PREVENTION_TYPE_SILENCE
-                 && unitCaster->GetSpellHistory()->IsSchoolLocked(m_spellInfo->GetSchoolMask()))
+                 && unitCaster->HasSpellHistory() && unitCaster->GetSpellHistory()->IsSchoolLocked(m_spellInfo->GetSchoolMask()))
             return SPELL_FAILED_NOT_READY;
     }
 
@@ -7697,7 +7718,8 @@ SpellCastResult Spell::CheckCast(bool strict, uint32* param1, uint32* param2)
 
     // xinef: check relic cooldown
     if (m_CastItem && m_CastItem->GetTemplate()->InventoryType == INVTYPE_RELIC && m_triggeredByAuraSpell)
-        if (unitCaster && unitCaster->GetSpellHistory()->HasCooldown(SPELL_RELIC_COOLDOWN) && !unitCaster->GetSpellHistory()->HasItemCooldown(SPELL_RELIC_COOLDOWN, m_CastItem->GetEntry()))
+        if (unitCaster && unitCaster->HasSpellHistory() && unitCaster->GetSpellHistory()->HasCooldown(SPELL_RELIC_COOLDOWN)
+            && !unitCaster->GetSpellHistory()->HasItemCooldown(SPELL_RELIC_COOLDOWN, m_CastItem->GetEntry()))
             return SPELL_FAILED_NOT_READY;
 
     // all ok
@@ -7740,7 +7762,7 @@ SpellCastResult Spell::CheckPetCast(Unit* target)
 
     // Check if spell is affected by GCD
     if (m_spellInfo->StartRecoveryCategory > 0)
-        if (unitCaster->GetCharmInfo() && unitCaster->GetSpellHistory()->HasGlobalCooldown(m_spellInfo))
+        if (unitCaster->GetCharmInfo() && unitCaster->HasSpellHistory() && unitCaster->GetSpellHistory()->HasGlobalCooldown(m_spellInfo))
             return SPELL_FAILED_NOT_READY;
 
     return CheckCast(true);
@@ -9144,6 +9166,12 @@ CurrentSpellTypes Spell::GetCurrentContainer() const
 
 bool Spell::CheckEffectTarget(Unit const* target, uint32 eff) const
 {
+    std::optional<bool> defaultLosCache;
+    return CheckEffectTarget(target, eff, defaultLosCache);
+}
+
+bool Spell::CheckEffectTarget(Unit const* target, uint32 eff, std::optional<bool>& defaultLosCache) const
+{
     Unit* unitCaster = m_caster->ToUnit();
     switch (m_spellInfo->Effects[eff].ApplyAuraName)
     {
@@ -9246,6 +9274,9 @@ bool Spell::CheckEffectTarget(Unit const* target, uint32 eff) const
             break;
         default: // normal case
         {
+            if (defaultLosCache.has_value())
+                return *defaultLosCache;
+
             uint32 losChecks = LINEOFSIGHT_ALL_CHECKS;
             if (GameObject const* gobCaster = GetGameObjectCaster())
             {
@@ -9254,6 +9285,7 @@ bool Spell::CheckEffectTarget(Unit const* target, uint32 eff) const
                 if (gobCaster->GetGOInfo()->IsIgnoringLOSChecks() ||
                     (gobCaster->GetGoType() == GAMEOBJECT_TYPE_TRAP && !gobCaster->GetOwnerGUID()))
                 {
+                    defaultLosCache = true;
                     return true;
                 }
 
@@ -9271,14 +9303,18 @@ bool Spell::CheckEffectTarget(Unit const* target, uint32 eff) const
 
                     if (!target->IsWithinLOS(x, y, z, VMAP::ModelIgnoreFlags::M2, LineOfSightChecks(losChecks)))
                     {
+                        defaultLosCache = false;
                         return false;
                     }
                 }
                 else if (!m_caster->IsWithinLOSInMap(target, VMAP::ModelIgnoreFlags::M2, LineOfSightChecks(losChecks), GetLOSCollisionHeight()))
                 {
+                    defaultLosCache = false;
                     return false;
                 }
             }
+
+            defaultLosCache = true;
             break;
         }
     }
@@ -9592,8 +9628,10 @@ void Spell::DoAllEffectOnLaunchTarget(TargetInfo& targetInfo, float* multiplier)
         unit = m_caster->GetGUID() == targetInfo.targetGUID ? unitCaster : ObjectAccessor::GetUnit(*m_caster, targetInfo.targetGUID);
     // In case spell reflect from target, do all effect on caster (if hit)
     // gameobject casts bounce onto the original caster (e.g. a reflected trap spell freezes the trap owner)
-    else if (targetInfo.missCondition == SPELL_MISS_REFLECT && targetInfo.reflectResult == SPELL_MISS_NONE)
+    else if (targetInfo.missCondition == SPELL_MISS_REFLECT && targetInfo.reflectResult == SPELL_MISS_NONE &&
+             CanSpellReflectOntoCaster(m_spellInfo))
         unit = unitCaster ? unitCaster : m_originalCaster;
+
     if (!unit)
         return;
 
@@ -10150,7 +10188,7 @@ bool Spell::HasGlobalCooldown() const
     if (!unitCaster->GetCharmInfo() && !unitCaster->IsPlayer())
         return false;
 
-    return unitCaster->GetSpellHistory()->HasGlobalCooldown(m_spellInfo);
+    return unitCaster->HasSpellHistory() && unitCaster->GetSpellHistory()->HasGlobalCooldown(m_spellInfo);
 }
 
 void Spell::TriggerGlobalCooldown()
@@ -10221,7 +10259,7 @@ void Spell::CancelGlobalCooldown()
         return;
 
     // Only players or controlled units have global cooldown
-    if (unitCaster->GetCharmInfo() || unitCaster->IsPlayer())
+    if ((unitCaster->GetCharmInfo() || unitCaster->IsPlayer()) && unitCaster->HasSpellHistory())
         unitCaster->GetSpellHistory()->CancelGlobalCooldown(m_spellInfo);
 }
 
