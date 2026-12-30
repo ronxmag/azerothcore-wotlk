@@ -71,11 +71,13 @@
 #include "Totem.h"
 #include "Transport.h"
 #include "UnitReactionUtils.h"
+#include "UpdateData.h"
 #include "UpdateFieldFlags.h"
 #include "UpdateFields.h"
 #include "Util.h"
 #include "Vehicle.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include <algorithm>
@@ -7914,13 +7916,15 @@ bool Unit::Attack(Unit* victim, bool meleeAttack)
     {
         EngageWithTarget(victim);
 
+        if (creature->IsInEvadeMode() || !GetVictim())
+            return false;
+
         if (!IsControlledByPlayer())
         {
             creature->SendAggroReaction();
 
             // On a creature this flag means that it attacks, being in combat is not enough
-            if (GetVictim())
-                SetUnitFlag(UNIT_FLAG_PET_IN_COMBAT);
+            SetUnitFlag(UNIT_FLAG_PET_IN_COMBAT);
 
             /// @todo: Implement aggro range, detection range and assistance range templates
             if (!(creature->HasFlagsExtra(CREATURE_FLAG_EXTRA_DONT_CALL_ASSISTANCE)))
@@ -8204,6 +8208,20 @@ bool Unit::HasAuraState(AuraStateType flag, SpellInfo const* spellProto, Unit co
     return HasFlag(UNIT_FIELD_AURASTATE, 1 << (flag - 1));
 }
 
+// Sends all fields that only the owner or charmer sees, for a unit the player sees already
+static void SendOwnerFields(Unit* unit, Player* player)
+{
+    unit->SetFieldNotifyFlag(UF_FLAG_OWNER);
+
+    UpdateData udata;
+    WorldPacket packet;
+    unit->BuildValuesUpdateBlockForPlayer(&udata, player);
+    udata.BuildPacket(packet);
+    player->SendDirectMessage(&packet);
+
+    unit->RemoveFieldNotifyFlag(UF_FLAG_OWNER);
+}
+
 void Unit::SetOwnerGUID(ObjectGuid owner)
 {
     if (GetOwnerGUID() == owner)
@@ -8220,15 +8238,7 @@ void Unit::SetOwnerGUID(ObjectGuid owner)
     if (!player || !player->HaveAtClient(this)) // if player cannot see this unit yet, he will receive needed data with create object
         return;
 
-    SetFieldNotifyFlag(UF_FLAG_OWNER);
-
-    UpdateData udata;
-    WorldPacket packet;
-    BuildValuesUpdateBlockForPlayer(&udata, player);
-    udata.BuildPacket(packet);
-    player->SendDirectMessage(&packet);
-
-    RemoveFieldNotifyFlag(UF_FLAG_OWNER);
+    SendOwnerFields(this, player);
 }
 
 uint8 Unit::GetLevelForAuraRank() const
@@ -15478,6 +15488,9 @@ bool Unit::SetCharmedBy(Unit* charmer, CharmType type, AuraApplication const* au
             default:
                 break;
         }
+
+        if (playerCharmer->HaveAtClient(this) && GetOwnerGUID() != playerCharmer->GetGUID())
+            SendOwnerFields(this, playerCharmer);
     }
     else if (IsPlayer())
         RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
@@ -17584,7 +17597,7 @@ void Unit::BuildValuesUpdate(uint8 updateType, ByteBuffer* data, Player* target)
         visibleFlag |= UF_FLAG_PRIVATE;
 
     Player* plr = GetCharmerOrOwnerPlayerOrPlayerItself();
-    if (GetOwnerGUID() == target->GetGUID())
+    if (GetOwnerGUID() == target->GetGUID() || GetCharmerGUID() == target->GetGUID())
         visibleFlag |= UF_FLAG_OWNER;
 
     if (HasDynamicFlag(UNIT_DYNFLAG_SPECIALINFO))
