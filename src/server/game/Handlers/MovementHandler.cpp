@@ -294,6 +294,10 @@ void WorldSession::HandleMoveWorldportAck()
     }
     newMap->LoadGrid(GetPlayer()->GetPositionX(), GetPlayer()->GetPositionY());
 
+    // Another copy of the same zone: UpdateZone has to send the world states of the new map
+    if (GetPlayer()->m_zoneUpdateId == GetPlayer()->GetZoneId())
+        GetPlayer()->m_zoneUpdateId = uint32(-1);
+
     GetPlayer()->SendInitialPacketsAfterAddToMap();
 
     // flight fast teleport case
@@ -1155,11 +1159,7 @@ void WorldSession::HandleMoveKnockBackAck(WorldPacket& recvData)
     }
 
     if (plrMover)
-    {
         plrMover->SetCanTeleport(true);
-        if (plrMover->IsFreeFlying())
-            plrMover->SetCanFly(true);
-    }
 
     if (mover->HasBroadcastRecipients(_player))
     {
@@ -1173,6 +1173,10 @@ void WorldSession::HandleMoveKnockBackAck(WorldPacket& recvData)
 
         mover->SendMessageToSet(&data, _player);
     }
+
+    // The client can't fly any more after a knockback until the server allows it again
+    if (mover->HasFlyAura() || mover->HasIncreaseMountedFlightSpeedAura() || (!plrMover && mover->IsFlightEnabled()))
+        mover->SetCanFly(true);
 }
 
 void WorldSession::HandleSummonResponseOpcode(WorldPacket& recvData)
