@@ -59,6 +59,7 @@
 #include "GuildMgr.h"
 #include "InstanceSaveMgr.h"
 #include "InstanceScript.h"
+#include "Item.h"
 #include "ItemRecovery.h"
 #include "LFGMgr.h"
 #include "Log.h"
@@ -102,6 +103,7 @@
 #include "Vehicle.h"
 #include "Weather.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
@@ -8486,6 +8488,13 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type)
             return;
         }
 
+        if (go->GetGoType() == GAMEOBJECT_TYPE_CHEST && go->GetGOInfo()->chest.groupLootRules &&
+            !go->IsLootAllowedFor(this))
+        {
+            SendLootError(guid, LOOT_ERROR_DIDNT_KILL);
+            return;
+        }
+
         loot = &go->loot;
 
         // Xinef: loot was generated and respawntime has passed since then, allow to recreate loot
@@ -8742,6 +8751,12 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type)
             // anyone can skin a looted corpse, even if the player who looted it is offline
             if (loot_type != LOOT_SKINNING && !recipient && !recipientGroup)
                 return;
+
+            if (loot_type != LOOT_SKINNING && HasPendingBind())
+            {
+                SendLootError(guid, LOOT_ERROR_DIDNT_KILL);
+                return;
+            }
 
             if (loot->loot_type == LOOT_NONE)
             {
@@ -10777,9 +10792,13 @@ void Player::RemovePetitionsAndSigns(ObjectGuid guid, uint32 type)
             itr->second.signatureMap.erase(signItr);
 
             // send update if charter owner in game
-            Player* owner = ObjectAccessor::FindConnectedPlayer(petition->ownerGuid);
-            if (owner)
+            if (Player* owner = ObjectAccessor::FindConnectedPlayer(petition->ownerGuid))
+            {
+                if (Item* item = owner->GetItemByGuid(petition->petitionGuid))
+                    sPetitionMgr->SyncCharterSignatures(item, owner);
+
                 owner->GetSession()->SendPetitionQueryOpcode(petition->petitionGuid);
+            }
         }
     }
 
