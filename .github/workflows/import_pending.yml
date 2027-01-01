@@ -10,8 +10,8 @@ jobs:
     strategy:
       fail-fast: false
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write  # 'write-all' is not a valid permission, should specify what is needed
+    timeout-minutes: 30
+    permissions: write-all
     if: github.repository == 'azerothcore/azerothcore-wotlk' && !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v7

@@ -34,6 +34,7 @@
 #include "GroupMgr.h"
 #include "GuildMgr.h"
 #include "ItemEnchantmentMgr.h"
+#include "Language.h"
 #include "LFGMgr.h"
 #include "Log.h"
 #include "MapMgr.h"
@@ -3787,8 +3788,8 @@ void ObjectMgr::LoadItemTemplates()
         }
 
         // Set after checks to ensure valid item quality
-        itemTemplate.BuyPrice *= sWorld->getRate(qualityToBuyValueConfig[itemTemplate.Quality]);
-        itemTemplate.SellPrice *= sWorld->getRate(qualityToSellValueConfig[itemTemplate.Quality]);
+        itemTemplate.BuyPrice *= sWorld->getFloatConfig(qualityToBuyValueConfig[itemTemplate.Quality]);
+        itemTemplate.SellPrice *= sWorld->getFloatConfig(qualityToSellValueConfig[itemTemplate.Quality]);
 
         // Fill categories map
         for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
@@ -7725,6 +7726,19 @@ AreaTriggerTeleport const* ObjectMgr::GetMapEntranceTrigger(uint32 Map) const
         }
     }
     return nullptr;
+}
+
+void ObjectMgr::AddAreaTriggerTeleportForTest(uint32 id, AreaTrigger const& trigger,
+    AreaTriggerTeleport const& teleport)
+{
+    _areaTriggerStore[id] = trigger;
+    _areaTriggerTeleportStore[id] = teleport;
+}
+
+void ObjectMgr::RemoveAreaTriggerTeleportForTest(uint32 id)
+{
+    _areaTriggerTeleportStore.erase(id);
+    _areaTriggerStore.erase(id);
 }
 
 void ObjectMgr::SetHighestGuids()
