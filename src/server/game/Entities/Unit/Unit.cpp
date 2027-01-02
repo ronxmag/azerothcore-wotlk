@@ -43,7 +43,9 @@
 #include "GameTime.h"
 #include "GridNotifiersImpl.h"
 #include "Group.h"
+#include "InstanceScript.h"
 #include "Log.h"
+#include "LootStore.h"
 #include "MapMgr.h"
 #include "MovementGenerator.h"
 #include "MovementPackets.h"
@@ -4536,10 +4538,10 @@ void Unit::_UpdateAutoRepeatSpell()
         SpellCastResult result = m_currentSpells[CURRENT_AUTOREPEAT_SPELL]->CheckCast(true);
         if (result != SPELL_CAST_OK)
         {
-            if (spellProto->Id != HUNTER_AUTOSHOOT)
-            {
+            // Auto Shot waits when it can't shoot, but not without a target
+            if (spellProto->Id != HUNTER_AUTOSHOOT ||
+                !m_currentSpells[CURRENT_AUTOREPEAT_SPELL]->m_targets.GetUnitTargetGUID())
                 InterruptSpell(CURRENT_AUTOREPEAT_SPELL);
-            }
 
             return;
         }
@@ -9869,10 +9871,7 @@ float Unit::SpellDoneCritChance(Unit const* /*victim*/, SpellInfo const* spellPr
     {
         case SPELL_DAMAGE_CLASS_MAGIC:
             {
-                if (schoolMask & SPELL_SCHOOL_MASK_NORMAL)
-                    crit_chance = 0.0f;
-                // For other schools
-                else if (IsPlayer())
+                if (IsPlayer())
                 {
                     crit_chance = GetFloatValue(static_cast<uint16>(PLAYER_SPELL_CRIT_PERCENTAGE1) + GetFirstSchoolInMask(schoolMask));
 
@@ -14734,7 +14733,8 @@ bool Unit::InitTamedPet(Pet* pet, uint8 level, uint32 spell_id)
         return false;
     }
 
-    pet->GetCharmInfo()->SetPetNumber(sObjectMgr->GeneratePetNumber(), true);
+    // The client looks the pet name up by this number and by the one in the GUID: both must be the same
+    pet->GetCharmInfo()->SetPetNumber(pet->GetGUID().GetEntry(), true);
     // this enables pet details window (Shift+P)
     pet->InitPetCreateSpells();
     pet->SetFullHealth();
@@ -16667,7 +16667,12 @@ void Unit::_EnterVehicle(Vehicle* vehicle, int8 seatId, AuraApplication const* a
 {
     // Must be called only from aura handler
     if (!IsAlive() || GetVehicleKit() == vehicle || vehicle->GetBase()->IsOnVehicle(this))
+    {
+        if (aurApp && !aurApp->GetRemoveMode())
+            vehicle->GetBase()->RemoveAura(const_cast<AuraApplication*>(aurApp));
+
         return;
+    }
 
     if (m_vehicle)
     {
@@ -16694,7 +16699,10 @@ void Unit::_EnterVehicle(Vehicle* vehicle, int8 seatId, AuraApplication const* a
     if (Player* player = ToPlayer())
     {
         if (vehicle->GetBase()->IsPlayer() && player->IsInCombat())
+        {
+            vehicle->GetBase()->RemoveAura(const_cast<AuraApplication*>(aurApp));
             return;
+        }
 
         sScriptMgr->AnticheatSetUnderACKmount(player);
 
@@ -16717,6 +16725,9 @@ void Unit::_EnterVehicle(Vehicle* vehicle, int8 seatId, AuraApplication const* a
     if (!m_vehicle->AddPassenger(this, seatId))
     {
         m_vehicle = nullptr;
+        if (!aurApp->GetRemoveMode())
+            vehicle->GetBase()->RemoveAura(const_cast<AuraApplication*>(aurApp));
+
         return;
     }
 

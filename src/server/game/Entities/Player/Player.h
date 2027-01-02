@@ -379,6 +379,7 @@ struct DuelInfo
     bool const IsMounted;
     DuelState State = DUEL_STATE_CHALLENGED;
     time_t StartTime = 0;
+    TimePoint CountdownEnd;     // StartTime only knows the second, the countdown of the client ends here
     time_t OutOfBoundsTime = 0;
 };
 
@@ -1826,6 +1827,7 @@ public:
     SkillStatusMap& GetSkillStatusMap() { return mSkillStatus; }
 
     void AddSpellMod(SpellModifier* mod, bool apply);
+    [[nodiscard]] bool IsSpellModOfOwnClass(SpellModifier const* mod) const;
     bool IsAffectedBySpellmod(SpellInfo const* spellInfo, SpellModifier* mod, Spell* spell = nullptr);
     bool HasSpellMod(SpellModifier* mod, Spell* spell);
     template <class T>
