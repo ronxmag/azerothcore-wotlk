@@ -16,6 +16,7 @@
  */
 
 #include "Player.h"
+#include "AccountFlags.h"
 #include "AccountMgr.h"
 #include "AchievementMgr.h"
 #include "AreaDefines.h"
@@ -42,6 +43,8 @@
 #include "ConditionMgr.h"
 #include "Config.h"
 #include "Containers.h"
+#include "Corpse.h"
+#include "Creature.h"
 #include "CreatureAI.h"
 #include "DatabaseEnv.h"
 #include "DBCStores.h"
@@ -49,9 +52,15 @@
 #include "Formulas.h"
 #include "GameEventMgr.h"
 #include "GameGraveyard.h"
+#include "GameObject.h"
 #include "GameTime.h"
 #include "GossipDef.h"
 #include "GridNotifiers.h"
+/// @todo: this import is not necessary for compilation and marked as unused by the IDE
+//  however, for some reasons removing it would cause a damn linking issue
+//  there is probably some underlying problem with imports which should properly addressed
+//  see: https://github.com/azerothcore/azerothcore-wotlk/issues/9766
+#include "GridNotifiersImpl.h"
 #include "Group.h"
 #include "GroupMgr.h"
 #include "Guild.h"
@@ -65,10 +74,13 @@
 #include "LFGMgr.h"
 #include "Log.h"
 #include "LootItemStorage.h"
+#include "LootStore.h"
+#include "Map.h"
 #include "MapMgr.h"
 #include "MiscPackets.h"
 #include "Object.h"
 #include "ObjectAccessor.h"
+#include "ObjectGuid.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "OutdoorPvP.h"
@@ -89,6 +101,7 @@
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellHistory.h"
+#include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "StringConvert.h"
 #include "TemporarySummon.h"
@@ -121,12 +134,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-
-/// @todo: this import is not necessary for compilation and marked as unused by the IDE
-//  however, for some reasons removing it would cause a damn linking issue
-//  there is probably some underlying problem with imports which should properly addressed
-//  see: https://github.com/azerothcore/azerothcore-wotlk/issues/9766
-#include "GridNotifiersImpl.h"
 
 enum CharacterFlags
 {
@@ -4568,7 +4575,7 @@ Corpse* Player::CreateCorpse()
     uint32 _cfi;
     for (uint8 i = 0; i < EQUIPMENT_SLOT_END; i++)
     {
-        if (m_items[i])
+        if (m_items[i] && !m_items[i]->IsBroken())
         {
             iDisplayID = m_items[i]->GetTemplate()->DisplayInfoID;
             iIventoryType = m_items[i]->GetTemplate()->InventoryType;
@@ -4720,15 +4727,21 @@ void Player::DurabilityPointsLoss(Item* item, int32 points)
 
     if (pOldDurability != pNewDurability)
     {
+        // A new item that is not stored yet also reports the head slot.
+        bool const equipped = item->IsEquipped() && m_items[item->GetSlot()] == item;
+
         // modify item stats _before_ Durability set to 0 to pass _ApplyItemMods internal check
-        if (pNewDurability == 0 && pOldDurability > 0 && item->IsEquipped())
+        if (pNewDurability == 0 && pOldDurability > 0 && equipped)
             _ApplyItemMods(item, item->GetSlot(), false);
 
         item->SetUInt32Value(ITEM_FIELD_DURABILITY, pNewDurability);
 
         // modify item stats _after_ restore durability to pass _ApplyItemMods internal check
-        if (pNewDurability > 0 && pOldDurability == 0 && item->IsEquipped())
+        if (pNewDurability > 0 && pOldDurability == 0 && equipped)
             _ApplyItemMods(item, item->GetSlot(), true);
+
+        if ((!pNewDurability || !pOldDurability) && equipped)
+            SetVisibleItemSlot(item->GetSlot(), item);
 
         item->SetState(ITEM_CHANGED, this);
     }
@@ -4870,7 +4883,11 @@ uint32 Player::_DurabilityRepair(uint16 pos, bool cost, float discountMod, bool 
 
     // reapply mods for total broken and repaired item if equipped
     if (IsEquipmentPos(pos) && !curDurability)
+    {
         _ApplyItemMods(item, pos & 255, true);
+        SetVisibleItemSlot(pos & 255, item);
+    }
+
     return TotalCost;
 }
 
@@ -9554,7 +9571,8 @@ void Player::RemovePet(Pet* pet, PetSaveMode mode, bool returnreagent)
         pet->AddObjectToRemoveList();
         pet->m_removed = true;
 
-        if (pet->isControlled())
+        // The bar of a charmed unit stays
+        if (pet->isControlled() && !GetCharmGUID())
         {
             WorldPacket data(SMSG_PET_SPELLS, 8);
             data << uint64(0);
@@ -9924,6 +9942,10 @@ bool Player::IsChatFiltered(std::string_view text)
 
 void Player::PetSpellInitialize()
 {
+    // The client has one bar for both, the bar of a charmed unit stays until the charm ends
+    if (GetCharmGUID())
+        return;
+
     Pet* pet = GetPet();
 
     if (!pet)
@@ -9967,8 +9989,7 @@ void Player::PetSpellInitialize()
 
     std::as_const(*pet).GetSpellHistory()->WritePacket<Pet>(data);
 
-    if (!GetCharmGUID())
-        SendPetGUIDs();
+    SendPetGUIDs();
 
     SendDirectMessage(&data);
 }
@@ -10311,11 +10332,26 @@ template AC_GAME_API void Player::ApplySpellMod(uint32 spellId, SpellModOp op, i
 template AC_GAME_API void Player::ApplySpellMod(uint32 spellId, SpellModOp op, uint32& basevalue, Spell* spell, bool temporaryPet);
 template AC_GAME_API void Player::ApplySpellMod(uint32 spellId, SpellModOp op, float& basevalue, Spell* spell, bool temporaryPet);
 
+// The client uses every modifier it gets for the spells of its own class
+bool Player::IsSpellModOfOwnClass(SpellModifier const* mod) const
+{
+    if (!mod)
+        return false;
+
+    SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(mod->spellId);
+    if (!spellInfo || !spellInfo->SpellFamilyName)
+        return true;
+
+    ChrClassesEntry const* classEntry = sChrClassesStore.LookupEntry(getClass());
+    return !classEntry || spellInfo->SpellFamilyName == classEntry->spellfamily;
+}
+
 void Player::AddSpellMod(SpellModifier* mod, bool apply)
 {
     LOG_DEBUG("spells.aura", "Player::AddSpellMod {}", mod->spellId);
     uint16 Opcode = (mod->type == SPELLMOD_FLAT) ? SMSG_SET_FLAT_SPELL_MODIFIER : SMSG_SET_PCT_SPELL_MODIFIER;
 
+    bool const isOwnClass = IsSpellModOfOwnClass(mod);
     int i = 0;
     flag96 _mask = 0;
     for (int eff = 0; eff < 96; ++eff)
@@ -10324,12 +10360,12 @@ void Player::AddSpellMod(SpellModifier* mod, bool apply)
             _mask[i++] = 0;
 
         _mask[i] = uint32(1) << (eff - (32 * i));
-        if (mod->mask & _mask)
+        if (isOwnClass && mod->mask & _mask)
         {
             int32 val = 0;
             for (SpellModContainer::iterator itr = m_spellMods[mod->op].begin(); itr != m_spellMods[mod->op].end(); ++itr)
             {
-                if ((*itr)->type == mod->type && (*itr)->mask & _mask)
+                if ((*itr)->type == mod->type && (*itr)->mask & _mask && IsSpellModOfOwnClass(*itr))
                     val += (*itr)->value;
             }
             val += apply ? mod->value : -(mod->value);
@@ -13022,7 +13058,9 @@ uint32 Player::GetResurrectionSpellId()
     }
 
     // Reincarnation (passive spell)  // prio: 1                  // Glyph of Renewed Life
-    if (prio < 1 && HasSpell(20608) && !GetSpellHistory()->HasCooldown(21169) && (HasAura(58059) || HasItemCount(17030)))
+    // Its long cooldown rules it out in arenas, see Spell::CheckCast
+    if (prio < 1 && !GetMap()->IsBattleArena() && HasSpell(20608) && !GetSpellHistory()->HasCooldown(21169) &&
+        (HasAura(58059) || HasItemCount(17030)))
         spell_id = 21169;
 
     return spell_id;
@@ -15428,9 +15466,12 @@ void Player::_SaveCharacter(bool create, CharacterDatabaseTransaction trans)
     auto formatEquipmentCache = [&]() -> std::string_view
     {
         buf.clear();
-        // cache equipment...
-        for (uint32 i = 0; i < EQUIPMENT_SLOT_END * 2; ++i)
-            appendUInt32(GetUInt32Value(PLAYER_VISIBLE_ITEM_1_ENTRYID + i));
+        // cache equipment... (the entry of a broken item is negative, the character list needs the plain one)
+        for (uint32 i = 0; i < EQUIPMENT_SLOT_END; ++i)
+        {
+            appendUInt32(std::abs(GetInt32Value(PLAYER_VISIBLE_ITEM_1_ENTRYID + i * 2)));
+            appendUInt32(GetUInt32Value(PLAYER_VISIBLE_ITEM_1_ENCHANTMENT + i * 2));
+        }
 
         // ...and bags for enum opcode
         for (uint32 i = INVENTORY_SLOT_BAG_START; i < INVENTORY_SLOT_BAG_END; ++i)

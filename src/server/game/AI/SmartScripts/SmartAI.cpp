@@ -173,7 +173,7 @@ WaypointNode const* SmartAI::GetNextWayPoint()
     WaypointNode const& node = mWayPoints->Nodes[mCurrentWPID - 1];
     mLastWP = &node;
     if (mLastWP->Id != mCurrentWPID)
-        LOG_ERROR("scripts.ai.sai", "SmartAI::GetNextWayPoint: Got not expected waypoint id {}, expected {}", mLastWP->Id, mCurrentWPID);
+        LOG_ERROR("scripts.ai.sai", "SmartAI::GetNextWayPoint: Creature entry {} uses path {} with unexpected point id {}, expected {}.", me->GetEntry(), mWayPoints->Id, mLastWP->Id, mCurrentWPID);
 
     return mLastWP;
 }
@@ -318,7 +318,7 @@ void SmartAI::PausePath(uint32 delay, bool forced)
 
     if (HasEscortState(SMART_ESCORT_PAUSED))
     {
-        LOG_ERROR("scripts.ai.sai", "SmartAI::StartPath: Creature entry {} wanted to pause waypoint movement while already paused, ignoring.", me->GetEntry());
+        LOG_ERROR("scripts.ai.sai", "SmartAI::PausePath: Creature entry {} wanted to pause waypoint movement while already paused, ignoring.", me->GetEntry());
         return;
     }
 
@@ -885,9 +885,13 @@ void SmartAI::JustRespawned()
     mDespawnTime = 0;
     mDespawnState = 0;
     mEscortState = SMART_ESCORT_NONE;
-    me->SetVisible(true);
-    if (me->GetFaction() != me->GetCreatureTemplate()->faction)
-        me->RestoreFaction();
+    // on spawn, keep a faction or visibility a script set (e.g. in OnCreatureCreate)
+    if (!me->IsFirstAppearance())
+    {
+        me->SetVisible(true);
+        if (me->GetFaction() != me->GetCreatureTemplate()->faction)
+            me->RestoreFaction();
+    }
     mJustReset = true;
     JustReachedHome();
     mFollowGuid.Clear();//do not reset follower on Reset(), we need it after combat evade
